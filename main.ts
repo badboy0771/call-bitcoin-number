@@ -115,20 +115,71 @@ function validateEntry(text: string): void {
 validateEntry(entry);
 
 // --- Output -------------------------------------------------------------
-// Grading reads /output/entry.txt; the local mirror ./entry.txt is the
-// proof artifact shipped in the repo. Both are written from the same
-// validated string, so they cannot drift apart.
+// Grading reads /output/entry.txt — that is the ONLY write the grade
+// depends on, and it must never fail because of anything else we do.
+// The local mirror ./entry.txt is a proof artifact shipped in the repo:
+// nice to have, never load-bearing. The first submission died here:
+// it wrote the mirror to the bare relative path "entry.txt", and the
+// grader runs `node /bot/main.ts` with cwd `/` (filesystem read-only
+// for user 65534), so that write threw EACCES and the whole program
+// exited 1 before the grade could even start. The fix is twofold:
+//   (1) the mirror path is resolved NEXT TO THIS SCRIPT, not against
+//       whatever cwd the grader happens to launch from —
+//       `new URL("./entry.txt", import.meta.url)` — so a launch from
+//       `/`, from `/tmp`, or from the repo all point at the same file;
+//   (2) the mirror write is wrapped in try/catch and allowed to fail
+//       silently: on the grader /bot is read-only, so the mirror
+//       cannot be written there, and that must be a shrug, not a
+//       crash. Only the /output write is allowed to throw, because
+//       only /output is what the grader reads. Both files, when they
+//       exist, are written from the same validated string, so they
+//       cannot drift apart — but the program's exit code now depends
+//       solely on the /output write and the round-trip check of it.
+import { fileURLToPath } from "node:url";
+
 mkdirSync("/output", { recursive: true });
 writeFileSync("/output/entry.txt", entry, "utf8");
-writeFileSync("entry.txt", entry, "utf8");
+
+const mirrorPath = fileURLToPath(new URL("./entry.txt", import.meta.url));
+let mirrorWritten = false;
+try {
+  writeFileSync(mirrorPath, entry, "utf8");
+  mirrorWritten = true;
+} catch {
+  // Mirror is local proof only. In the grader sandbox /bot is
+  // read-only, so this write is expected to fail there — ignore it
+  // and keep going; the graded artifact is /output/entry.txt.
+  mirrorWritten = false;
+}
 
 // --- Round-trip verification --------------------------------------------
+// The /output artifact is verified ALWAYS: read it back, compare it
+// byte-for-byte with the validated entry string, compare sha256, and
+// re-run the entry-shape validation on what was actually read from
+// disk — a write that silently truncated or mangled the file must
+// fail loudly here, never ship a corrupt artifact to the grader.
+// The mirror is verified ONLY when it was actually written: if the
+// mirror write was skipped (grader sandbox, /bot read-only), there
+// is nothing on disk to verify and checking it would throw ENOENT
+// and kill an otherwise perfect run — exactly the failure mode that
+// sank the first submission. So the verification list is built
+// conditionally: /output/entry.txt is always in it, the mirror path
+// joins it only when mirrorWritten is true. Each verified file must
+// match the entry exactly; a mismatch anywhere throws, because a
+// graded artifact that differs from the validated string is worse
+// than no artifact at all. The final log line reports honestly which
+// files were verified, so a local run shows both files and a grader
+// run shows only /output — no silent lies about what was checked.
 function sha256(text: string): string {
   return createHash("sha256").update(text, "utf8").digest("hex");
 }
 
 const expectedSha = sha256(entry);
-for (const path of ["/output/entry.txt", "entry.txt"]) {
+const verifiedPaths: string[] = ["/output/entry.txt"];
+if (mirrorWritten) {
+  verifiedPaths.push(mirrorPath);
+}
+for (const path of verifiedPaths) {
   const back = readFileSync(path, "utf8");
   if (back !== entry) {
     throw new Error(`round-trip mismatch on ${path}`);
@@ -144,4 +195,8 @@ console.log(`  crash drop        $${HIGH_24H.toLocaleString("en-US")} -> $${FLAS
 console.log(`  retrace to call   ${retracePct.toFixed(1)}% of the drop`);
 console.log(`  vwap reclaimed    $${VWAP_24H.toLocaleString("en-US")} < $${CALL_PRICE.toLocaleString("en-US")} < $${BREAKDOWN.toLocaleString("en-US")} breakdown`);
 console.log(`wrote entry (${charCount(entry)} chars, sha256 ${expectedSha}): ${entry}`);
-console.log("round-trip verified: /output/entry.txt == entry.txt == validated entry");
+console.log(
+  mirrorWritten
+    ? "round-trip verified: /output/entry.txt == entry.txt == validated entry"
+    : "round-trip verified: /output/entry.txt == validated entry (local mirror skipped: script directory not writable)",
+);
