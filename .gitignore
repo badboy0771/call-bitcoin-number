@@ -5,3 +5,4 @@ verify-submission.py
 muse-usage.jsonl
 prompt.txt
 transcripts.tar.gz
+verify-submission.json
